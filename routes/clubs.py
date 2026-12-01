@@ -210,6 +210,45 @@ async def create_team(data: TeamIn, user=Depends(require_roles("admin", "coordin
     }
 
 
+# Campos de documentos que guardan el NOMBRE del equipo (hojas, asistencia, chat, ropa, caja, inventario…).
+TEAM_NAME_KEYS = ("team", "team_snapshot", "player_team", "assigned_to_team")
+
+
+async def _cascade_team_rename(club_id: str, old: str, new: str) -> None:
+    """Al renombrar un equipo, todo lo que lo referencia por nombre pasa al nombre nuevo:
+    entrenadores asignados (si no, perderían el acceso), hojas, asistencia, salas de chat, packs de ropa…"""
+    from postgres_compat import _sql_literal
+
+    o, n, c = _sql_literal(old), _sql_literal(new), _sql_literal(club_id)
+    await db.execute(
+        f"""
+        update public.profiles
+        set equipos_asignados = array_replace(equipos_asignados, {o}, {n})
+        where club_id = {c}::uuid and {o} = any(equipos_asignados);
+        """
+    )
+    for key in TEAM_NAME_KEYS:
+        await db.execute(
+            f"""
+            update public.app_documents
+            set doc = jsonb_set(doc, '{{{key}}}', to_jsonb({n}::text))
+            where doc->>'club_id' = {c} and doc->>'{key}' = {o};
+            """
+        )
+    # Calendarios RFFM: el equipo del club se enlaza por su nombre (también lo usa el control de hojas).
+    for coll, key in (("rffm_teams", "team_name"), ("rffm_matches", "team_name"),
+                      ("rffm_scorers", "parent_team_name"), ("rffm_standings", "parent_team_name")):
+        await db.execute(
+            f"""
+            update public.app_documents
+            set doc = jsonb_set(doc, '{{{key}}}', to_jsonb({n}::text))
+            where collection = '{coll}' and doc->>'club_id' = {c} and doc->>'{key}' = {o};
+            """
+        )
+    if hasattr(db, "players") and hasattr(db.players, "_invalidate"):
+        db.players._invalidate()
+
+
 @router.put("/teams/{team_id}", response_model=TeamOut)
 async def update_team(team_id: str, data: TeamIn, user=Depends(require_roles("admin", "coordinator"))):
     club_id = require_club_context(user)
@@ -217,7 +256,7 @@ async def update_team(team_id: str, data: TeamIn, user=Depends(require_roles("ad
 
     existing = await _sql_rows(
         f"""
-        select json_build_object('id', id::text)::text from public.teams
+        select json_build_object('id', id::text, 'nombre', nombre, 'temporada', temporada)::text from public.teams
         where id = {_sql_literal(team_id)}::uuid
           and club_id = {_sql_literal(club_id)}::uuid
         limit 1;
@@ -225,8 +264,22 @@ async def update_team(team_id: str, data: TeamIn, user=Depends(require_roles("ad
     )
     if not existing:
         raise HTTPException(status_code=404, detail="Equipo no encontrado")
+    old_name = (existing[0].get("nombre") or "").strip()
 
     nombre = data.nombre.strip()
+    if nombre.lower() != old_name.lower():
+        dup = await _sql_rows(
+            f"""
+            select json_build_object('id', id::text)::text from public.teams
+            where club_id = {_sql_literal(club_id)}::uuid
+              and lower(trim(nombre)) = lower({_sql_literal(nombre)})
+              and temporada = {_sql_literal(data.temporada)}
+              and id <> {_sql_literal(team_id)}::uuid
+            limit 1;
+            """
+        )
+        if dup:
+            raise HTTPException(status_code=409, detail=f"Ya hay otro equipo llamado «{nombre}» esta temporada")
     categoria = (data.categoria or nombre).strip()
     await db.execute(
         f"""
@@ -252,6 +305,8 @@ async def update_team(team_id: str, data: TeamIn, user=Depends(require_roles("ad
           and club_id = {_sql_literal(club_id)}::uuid;
         """
     )
+    if old_name and nombre != old_name:
+        await _cascade_team_rename(club_id, old_name, nombre)
     rows = await _sql_rows(
         f"""
         select
