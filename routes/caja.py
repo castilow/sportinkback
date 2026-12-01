@@ -415,6 +415,15 @@ class EntidadCfg(BaseModel):
     serie: str = Field(min_length=1, max_length=6)
     exenta_iva: bool = False
     verifactu: bool = False  # sus cobros se registran como facturas en la AEAT (VeriFactu)
+    logo: str = Field(default="", max_length=400_000)  # escudo del recibo (imagen pequeña en base64)
+
+    @field_validator("logo")
+    @classmethod
+    def _v_logo(cls, v):
+        v = (v or "").strip()
+        if v and not re.match(r"^data:image/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$", v):
+            raise ValueError("El escudo debe ser una imagen PNG, JPG o WEBP")
+        return v
 
     @field_validator("serie")
     @classmethod
@@ -469,6 +478,7 @@ async def put_config(data: ConfigIn, user=Depends(require_roles(*CAJA_ROLES))):
         "papel": data.recibo.get("papel") if data.recibo.get("papel") in ("80", "58", "a4") else "80",
         "copias": 2 if int(data.recibo.get("copias") or 1) >= 2 else 1,
         "pie": str(data.recibo.get("pie") or "")[:200],
+        "auto": bool(data.recibo.get("auto")),
     }
     motivos = [str(m)[:60] for m in data.motivos_salida if str(m).strip()]
 

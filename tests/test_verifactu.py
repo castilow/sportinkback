@@ -94,6 +94,8 @@ def test_respuestas_de_dinvbox(monkeypatch):
     assert bad["estado"] == "rechazada" and bad["error_codigo"] == "1105"
     err = verifactu._apply_result("m", {"status": "200", "error": 10, "job_id": 31, "data": {"ErrorCode": 0, "ErrorDescription": "Undefined array key"}})
     assert err["estado"] == "error" and "Undefined" in err["error"]
+    sello = verifactu._apply_result("m", {"status": False, "data": {"error": "No existe sellos activos para NIF proporcionado o no tiene permisos para usarlo."}})
+    assert sello["estado"] == "error" and "sellos activos" in sello["error"]
 
 
 # ---------------------------------------------------------------- con BD

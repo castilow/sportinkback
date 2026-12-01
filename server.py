@@ -910,7 +910,7 @@ async def list_players(
 
 
 @api_router.post("/players")
-async def create_player(data: PlayerIn, user=Depends(require_roles("admin", "coordinator"))):
+async def create_player(data: PlayerIn, user=Depends(require_roles("admin", "coordinator", "office"))):
     club_id = require_club_context(user)
     doc = data.model_dump()
     resolved_team_id, resolved_team = await _resolve_team_name(club_id, doc.get("team_id"), doc.get("team") or "")
@@ -925,7 +925,7 @@ async def create_player(data: PlayerIn, user=Depends(require_roles("admin", "coo
 
 
 @api_router.put("/players/{player_id}")
-async def update_player(player_id: str, data: PlayerIn, user=Depends(require_roles("admin", "coordinator"))):
+async def update_player(player_id: str, data: PlayerIn, user=Depends(require_roles("admin", "coordinator", "office"))):
     club_id = require_club_context(user)
     existing = await db.players.find_one({"id": player_id}, {"_id": 0})
     if not existing:
@@ -1395,7 +1395,7 @@ async def import_commit(batch_id: str, user=Depends(require_roles("admin"))):
 # ------------------ Export Excel ------------------
 @api_router.get("/players/export.xlsx")
 async def export_players(category: Optional[str] = None, team: Optional[str] = None,
-                          user=Depends(require_roles("admin", "coordinator"))):
+                          user=Depends(require_roles("admin", "coordinator", "office"))):
     import pandas as pd
     club_id = require_club_context(user)
     query = {"club_id": club_id}
@@ -1497,7 +1497,7 @@ async def monthly_report(user=Depends(require_roles("admin", "coordinator"))):
 
 # ------------------ Reminders (MOCK) ------------------
 @api_router.post("/reminders/send")
-async def send_reminder(data: ReminderSendIn, user=Depends(require_roles("admin", "coordinator"))):
+async def send_reminder(data: ReminderSendIn, user=Depends(require_roles("admin", "coordinator", "office"))):
     player = await db.players.find_one(scoped(user, {"id": data.player_id}), {"_id": 0})
     if not player:
         raise HTTPException(status_code=404, detail="Jugador no encontrado")

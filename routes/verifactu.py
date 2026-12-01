@@ -227,8 +227,11 @@ def _apply_result(mov_id: str, payload: dict) -> dict:
             patch["job_id"] = str(payload.get("job_id"))
         if data.get("ValidationUrl"):
             patch["qr_url"] = data["ValidationUrl"]
-    elif payload.get("error") not in (None, False, 0, "0") or (data and data.get("ErrorDescription")):
-        desc = (data or {}).get("ErrorDescription") or payload.get("message") or str(payload.get("error"))
+    elif (payload.get("error") not in (None, False, 0, "0") or payload.get("status") is False
+          or (data and (data.get("ErrorDescription") or data.get("error")))):
+        # p. ej. {"status": false, "data": {"error": "No existe sellos activos para NIF proporcionado ..."}}
+        desc = ((data or {}).get("ErrorDescription") or (data or {}).get("error") or payload.get("message")
+                or str(payload.get("error") or "error sin detalle"))
         patch.update(estado="error", error=f"Dinvbox: {desc}"[:300])
         if payload.get("job_id") is not None:
             patch["job_id"] = str(payload.get("job_id"))
