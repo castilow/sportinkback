@@ -2265,7 +2265,7 @@ async def add_rffm_team(data: RffmTeamIn, user=Depends(require_roles("admin", "c
 
 @api_router.get("/rffm/teams")
 async def list_rffm_teams(user=Depends(get_current_user)):
-    teams = await db.rffm_teams.find(scoped(user), {"_id": 0}).sort("team_name", 1).to_list(200)
+    teams = await db.rffm_teams.find(scoped(user), {"_id": 0}).sort("team_name", 1).to_list(500)
     latest = None
     for t in teams:
         ts = t.get("last_synced_at")
@@ -2286,44 +2286,55 @@ async def delete_rffm_team(team_id: str, user=Depends(require_roles("admin", "co
     return {"ok": True}
 
 
+RFFM_TEAM_CONCURRENCY = int(os.environ.get("RFFM_SYNC_CONCURRENCY", "3"))
+
+
+async def _rffm_replace(collection: str, team_id: str, docs: list) -> None:
+    """Borra los documentos de un equipo RFFM y mete los nuevos, en 2 consultas (antes: 1 por fila)."""
+    from postgres_compat import _sql_literal
+    await db.execute(
+        f"delete from public.app_documents where collection = {_sql_literal(collection)} "
+        f"and doc->>'rffm_team_id' = {_sql_literal(team_id)}"
+    )
+    if docs:
+        await getattr(db, collection).insert_many(docs)
+
+
 async def _do_sync(team: dict) -> dict:
     team_id = team["id"]
     calendar_url = team.get("calendar_url") or team.get("rffm_url")
     standings_url = team.get("standings_url") or _derive_url(calendar_url, "competicion/clasificaciones")
     scorers_url = team.get("scorers_url") or _derive_url(calendar_url, "competicion/goleadores")
 
-    matches = _scrape_rffm_calendar(calendar_url)
-    scorers = _scrape_rffm_scorers(scorers_url)
-    standings = _scrape_rffm_standings(standings_url)
-
-    await db.rffm_matches.delete_many({"rffm_team_id": team_id})
-    if matches:
-        await db.rffm_matches.insert_many([{
-            **m, "id": str(uuid.uuid4()), "rffm_team_id": team_id, "club_id": team.get("club_id"),
-            "team_name": team["team_name"],
-            "venue": team.get("venue") if m["is_rayo_home"] else None,
-            "synced_at": now_iso(),
-        } for m in matches])
-
-    await db.rffm_scorers.delete_many({"rffm_team_id": team_id})
-    if scorers:
-        await db.rffm_scorers.insert_many([{
-            **s, "id": str(uuid.uuid4()), "rffm_team_id": team_id, "club_id": team.get("club_id"),
-            "parent_team_name": team["team_name"], "synced_at": now_iso(),
-        } for s in scorers])
-
-    await db.rffm_standings.delete_many({"rffm_team_id": team_id})
-    if standings:
-        await db.rffm_standings.insert_many([{
-            **st, "id": str(uuid.uuid4()), "rffm_team_id": team_id, "club_id": team.get("club_id"),
-            "parent_team_name": team["team_name"], "synced_at": now_iso(),
-        } for st in standings])
+    # Las 3 páginas de la RFFM a la vez y fuera del bucle de eventos: así la app no se queda
+    # congelada para el resto de usuarios mientras se sincroniza.
+    matches, scorers, standings = await asyncio.gather(
+        asyncio.to_thread(_scrape_rffm_calendar, calendar_url),
+        asyncio.to_thread(_scrape_rffm_scorers, scorers_url),
+        asyncio.to_thread(_scrape_rffm_standings, standings_url),
+    )
+    now = now_iso()
+    await _rffm_replace("rffm_matches", team_id, [{
+        **m, "id": str(uuid.uuid4()), "rffm_team_id": team_id, "club_id": team.get("club_id"),
+        "team_name": team["team_name"],
+        "venue": team.get("venue") if m["is_rayo_home"] else None,
+        "synced_at": now,
+    } for m in matches])
+    await _rffm_replace("rffm_scorers", team_id, [{
+        **sc, "id": str(uuid.uuid4()), "rffm_team_id": team_id, "club_id": team.get("club_id"),
+        "parent_team_name": team["team_name"], "synced_at": now,
+    } for sc in scorers])
+    await _rffm_replace("rffm_standings", team_id, [{
+        **st, "id": str(uuid.uuid4()), "rffm_team_id": team_id, "club_id": team.get("club_id"),
+        "parent_team_name": team["team_name"], "synced_at": now,
+    } for st in standings])
 
     await db.rffm_teams.update_one({"id": team_id}, {"$set": {
-        "last_synced_at": now_iso(),
+        "last_synced_at": now,
         "matches_count": len(matches),
         "scorers_count": len(scorers),
         "standings_count": len(standings),
+        "last_error": None,
     }})
     return {"matches": len(matches), "scorers": len(scorers), "standings": len(standings)}
 
@@ -2336,17 +2347,66 @@ async def sync_rffm_team(team_id: str, user=Depends(require_roles("admin", "coor
     return await _do_sync(team)
 
 
+# «Sincronizar todos» va en segundo plano: con 25 equipos son ~75 páginas de la RFFM y la
+# petición caducaba antes de terminar. El navegador consulta el progreso en /rffm/sync-status.
+_RFFM_JOBS: dict = {}
+
+
+def _rffm_job_public(job: Optional[dict]) -> dict:
+    if not job:
+        return {"running": False, "total": 0, "done": 0, "results": []}
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+async def _run_rffm_job(club_id: str, teams: list) -> None:
+    job = _RFFM_JOBS[club_id]
+    sem = asyncio.Semaphore(max(1, RFFM_TEAM_CONCURRENCY))
+
+    async def one(t):
+        async with sem:
+            job["current"] = sorted(set(job.get("current", [])) | {t["team_name"]})
+            try:
+                r = await _do_sync(t)
+                res = {"team": t["team_name"], **r, "ok": True}
+            except Exception as e:  # un equipo que falla no para a los demás
+                msg = getattr(e, "detail", None) or str(e)
+                res = {"team": t["team_name"], "ok": False, "error": str(msg)[:300]}
+                try:
+                    await db.rffm_teams.update_one({"id": t["id"]}, {"$set": {"last_error": res["error"], "last_error_at": now_iso()}})
+                except Exception:
+                    pass
+            job["results"].append(res)
+            job["done"] += 1
+            job["current"] = [n for n in job.get("current", []) if n != t["team_name"]]
+
+    try:
+        await asyncio.gather(*(one(t) for t in teams))
+    finally:
+        job["running"] = False
+        job["current"] = []
+        job["finished_at"] = now_iso()
+        job["ok"] = sum(1 for r in job["results"] if r.get("ok"))
+        job["failed"] = sum(1 for r in job["results"] if not r.get("ok"))
+
+
 @api_router.post("/rffm/sync-all")
 async def sync_all_rffm(user=Depends(require_roles("admin", "coordinator"))):
-    teams = await db.rffm_teams.find(scoped(user), {"_id": 0}).to_list(200)
-    results = []
-    for t in teams:
-        try:
-            r = await _do_sync(t)
-            results.append({"team": t["team_name"], **r, "ok": True})
-        except Exception as e:
-            results.append({"team": t["team_name"], "ok": False, "error": str(e)})
-    return {"results": results}
+    club_id = require_club_context(user)
+    job = _RFFM_JOBS.get(club_id)
+    if job and job.get("running"):
+        return _rffm_job_public(job)  # ya hay una en marcha: no se lanza otra
+    teams = await db.rffm_teams.find(scoped(user), {"_id": 0}).to_list(500)
+    job = {"running": bool(teams), "total": len(teams), "done": 0, "results": [], "current": [],
+           "started_at": now_iso(), "finished_at": None if teams else now_iso(), "by": user.get("name") or ""}
+    _RFFM_JOBS[club_id] = job
+    if teams:
+        job["_task"] = asyncio.create_task(_run_rffm_job(club_id, teams))
+    return _rffm_job_public(job)
+
+
+@api_router.get("/rffm/sync-status")
+async def sync_status_rffm(user=Depends(require_roles("admin", "coordinator"))):
+    return _rffm_job_public(_RFFM_JOBS.get(require_club_context(user)))
 
 
 @api_router.get("/rffm/matches")
@@ -2354,7 +2414,7 @@ async def list_rffm_matches(team_id: Optional[str] = None, user=Depends(get_curr
     q = scoped(user)
     if team_id:
         q["rffm_team_id"] = team_id
-    return await db.rffm_matches.find(q, {"_id": 0}).sort([("team_name", 1), ("jornada", 1)]).to_list(2000)
+    return await db.rffm_matches.find(q, {"_id": 0}).sort([("team_name", 1), ("jornada", 1)]).to_list(10000)
 
 
 @api_router.get("/rffm/scorers")
@@ -2362,7 +2422,7 @@ async def list_rffm_scorers(team_id: Optional[str] = None, user=Depends(get_curr
     q = scoped(user)
     if team_id:
         q["rffm_team_id"] = team_id
-    return await db.rffm_scorers.find(q, {"_id": 0}).sort("goals", -1).to_list(500)
+    return await db.rffm_scorers.find(q, {"_id": 0}).sort("goals", -1).to_list(10000)
 
 
 @api_router.get("/rffm/standings")
@@ -2370,7 +2430,7 @@ async def list_rffm_standings(team_id: Optional[str] = None, user=Depends(get_cu
     q = scoped(user)
     if team_id:
         q["rffm_team_id"] = team_id
-    return await db.rffm_standings.find(q, {"_id": 0}).sort([("parent_team_name", 1), ("position", 1)]).to_list(2000)
+    return await db.rffm_standings.find(q, {"_id": 0}).sort([("parent_team_name", 1), ("position", 1)]).to_list(10000)
 
 
 # ------------------ Feature routers (modularised) ------------------
@@ -2562,7 +2622,7 @@ async def dashboard_stats(user=Depends(get_current_user)):
         db.incidents.count_documents(scoped(user, {"status": "abierta"})),
         db.tickets.count_documents(scoped(user, {"status": "pendiente"})),
         db.injuries.find(scoped(user), {"_id": 0, "status": 1, "closed_at": 1}).to_list(5000),
-        db.rffm_matches.find(scoped(user), {"_id": 0}).to_list(2000),
+        db.rffm_matches.find(scoped(user), {"_id": 0}).to_list(10000),
     )
 
     total = len(players)

@@ -296,10 +296,26 @@ class PostgresCollection:
         output = await self._db.execute_scalar(sql)
         return InsertOneResult(inserted_id=int(output) if output else None)
 
-    async def insert_many(self, docs: Iterable[dict]) -> list[InsertOneResult]:
-        results = []
+    async def insert_many(self, docs: Iterable[dict], chunk: int = 200) -> list[InsertOneResult]:
+        """Inserta en bloque (un INSERT de varias filas por cada `chunk` documentos).
+        Antes era un INSERT por documento: con cientos de filas (p. ej. calendarios RFFM
+        de 25 equipos) eran cientos de idas y vueltas a la base de datos."""
+        clean_docs = []
         for doc in docs:
-            results.append(await self.insert_one(doc))
+            clean = copy.deepcopy(doc)
+            clean.pop("_id", None)
+            clean_docs.append(clean)
+        results: list[InsertOneResult] = []
+        name = _sql_literal(self._name)
+        for i in range(0, len(clean_docs), chunk):
+            part = clean_docs[i:i + chunk]
+            values = ", ".join(f"({name}, {_json_literal(d)})" for d in part)
+            sql = f"insert into public.app_documents (collection, doc) values {values} returning row_id"
+            output = await self._db.execute(sql)
+            ids = [int(x) for x in (output or "").splitlines() if x.strip().isdigit()]
+            results.extend(InsertOneResult(inserted_id=rid) for rid in ids)
+            if len(ids) < len(part):  # p. ej. Management API sin "returning": rellenar
+                results.extend(InsertOneResult(inserted_id=None) for _ in range(len(part) - len(ids)))
         return results
 
     async def update_one(self, query: dict, update: dict, upsert: bool = False) -> UpdateResult:
